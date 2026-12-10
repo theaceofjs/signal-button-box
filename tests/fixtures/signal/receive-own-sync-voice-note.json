@@ -1,0 +1,48 @@
+{
+  "jsonrpc": "2.0",
+  "method": "receive",
+  "params": {
+    "subscription": 0,
+    "result": {
+      "envelope": {
+        "source": "00000000-0000-4000-8000-000000000003",
+        "sourceNumber": null,
+        "sourceUuid": "00000000-0000-4000-8000-000000000003",
+        "sourceName": "<sourceName-2>",
+        "sourceDevice": 1,
+        "timestamp": 1700053986239,
+        "serverReceivedTimestamp": 1700053987340,
+        "serverDeliveredTimestamp": 1700053987363,
+        "syncMessage": {
+          "sentMessage": {
+            "destination": "+15550000006",
+            "destinationNumber": "+15550000006",
+            "destinationUuid": "00000000-0000-4000-8000-000000000001",
+            "timestamp": 1700053986239,
+            "message": null,
+            "expiresInSeconds": 0,
+            "isExpirationUpdate": false,
+            "viewOnce": false,
+            "isEndSession": false,
+            "isProfileKeyUpdate": false,
+            "hasProfileKey": true,
+            "attachments": [
+              {
+                "contentType": "audio/aac",
+                "filename": null,
+                "id": "fixtureAttachment02.aac",
+                "size": 8313,
+                "width": null,
+                "height": null,
+                "caption": null,
+                "uploadTimestamp": 1700053986621,
+                "isVoiceNote": true
+              }
+            ]
+          }
+        }
+      },
+      "account": "00000000-0000-4000-8000-000000000003"
+    }
+  }
+}

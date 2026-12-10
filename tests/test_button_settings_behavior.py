@@ -1,0 +1,372 @@
+import math
+import os
+import shutil
+import struct
+import tempfile
+import unittest
+import wave
+import sys
+import types
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+gpiozero = types.ModuleType("gpiozero")
+gpiozero.Button = object
+gpiozero.LED = object
+with patch.dict(sys.modules, {"gpiozero": gpiozero}):
+    import messagebox.button_send as button_send  # noqa: E402
+from messagebox.settings import defaults  # noqa: E402
+
+
+class FakeLed:
+    def __init__(self):
+        self.state = None
+
+    def on(self):
+        self.state = "on"
+
+    def off(self):
+        self.state = "off"
+
+
+class ButtonSettingsBehaviorTests(unittest.TestCase):
+    def test_manual_ring_request_remains_in_flight_until_ring_finishes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request = Path(directory) / "ring-request"
+            request.touch()
+            observed = []
+
+            def ring_alert(*, source):
+                observed.append((source, request.exists()))
+                return True
+
+            with patch.object(button_send, "RING_REQUEST_FILE", str(request)), patch.object(
+                button_send, "ring_alert", side_effect=ring_alert
+            ):
+                button_send.maybe_manual_ring()
+
+            self.assertEqual(observed, [("dashboard", True)])
+            self.assertFalse(request.exists())
+
+    def test_manual_ring_request_survives_failed_playback_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request = Path(directory) / "ring-request"
+            request.touch()
+
+            with patch.object(button_send, "RING_REQUEST_FILE", str(request)), patch.object(
+                button_send, "ring_alert", side_effect=RuntimeError("playback failed")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "playback failed"):
+                    button_send.maybe_manual_ring()
+
+            self.assertTrue(request.exists())
+
+    def test_manual_ring_request_survives_missing_ringtone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request = Path(directory) / "ring-request"
+            request.touch()
+
+            with patch.object(
+                button_send, "RING_REQUEST_FILE", str(request)
+            ), patch.object(
+                button_send, "ring_alert", return_value=False
+            ):
+                button_send.maybe_manual_ring()
+
+            self.assertTrue(request.exists())
+
+    def test_missing_ringtone_reports_incomplete_playback(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            button_send, "ringtone_path", return_value=Path(directory) / "missing.wav"
+        ), patch.object(button_send, "log"), patch.object(
+            button_send.subprocess,
+            "Popen",
+            side_effect=AssertionError("player started"),
+        ):
+            self.assertFalse(button_send.ring_alert(source="dashboard", settings={}))
+
+    def test_review_approval_requires_a_new_press_after_recording_release(self):
+        for fresh_press in (False, True):
+            with self.subTest(fresh_press=fresh_press):
+                calls = []
+                button = types.SimpleNamespace(is_pressed=True)
+                tick = [0]
+                def release():
+                    calls.append("release")
+                    button.is_pressed = False
+                def now():
+                    tick[0] += 1
+                    button.is_pressed = fresh_press and tick[0] >= 2
+                    return tick[0] * .05
+                process = types.SimpleNamespace(polls=0, stopped=False)
+                def poll():
+                    process.polls += 1
+                    return 0 if process.stopped or process.polls > 7 else None
+                def terminate():
+                    calls.append("terminate")
+                    process.stopped = True
+                process.poll = poll
+                process.terminate = terminate
+                process.wait = lambda: None
+                def spawn(*args, **kwargs):
+                    self.assertFalse(button.is_pressed)
+                    calls.append("spawn")
+                    return process
+                with patch.object(button_send, "button", button, create=True), patch.object(button_send, "wait_for_stable_open", side_effect=release), patch.object(button_send.time, "monotonic", side_effect=now), patch.object(button_send.time, "sleep"), patch.object(button_send.subprocess, "Popen", side_effect=spawn), patch.object(button_send, "acknowledge_guided_press") as acknowledge:
+                    result = button_send.play_audio_for_approval("review.wav", "test", action="approve_review")
+                self.assertEqual(result, fresh_press)
+                self.assertEqual(calls[:2], ["release", "spawn"])
+                self.assertEqual(acknowledge.call_count, int(fresh_press))
+                self.assertEqual(calls.count("terminate"), int(fresh_press))
+
+    def settings(self, **changes):
+        document = defaults({"TZ": "America/New_York"})
+        document.update(changes)
+        return document
+
+    def test_quiet_hours_cross_midnight_and_dst_boundary(self):
+        settings = self.settings()
+        zone = ZoneInfo("America/New_York")
+        self.assertTrue(button_send.quiet_hours(settings, datetime(2026, 3, 8, 1, 30, tzinfo=zone)))
+        self.assertTrue(button_send.quiet_hours(settings, datetime(2026, 3, 8, 3, 30, tzinfo=zone)))
+        self.assertFalse(button_send.quiet_hours(settings, datetime(2026, 3, 8, 12, 0, tzinfo=zone)))
+        settings["quiet_hours"]["enabled"] = False
+        self.assertFalse(button_send.quiet_hours(settings, datetime(2026, 3, 8, 1, 30, tzinfo=zone)))
+
+    def test_short_and_long_press_classification(self):
+        presses = iter([True, False])
+        self.assertEqual(
+            button_send.wait_for_hold_intent(
+                presses.__next__,
+                0.7,
+                0.1,
+                monotonic=iter([0.0, 0.1, 0.2]).__next__,
+                sleeper=lambda _seconds: None,
+            ),
+            "play",
+        )
+        clock = iter([0.0, 0.2, 0.4, 0.8]).__next__
+        self.assertEqual(
+            button_send.wait_for_hold_intent(
+                lambda: True,
+                0.7,
+                0.1,
+                monotonic=clock,
+                sleeper=lambda _seconds: None,
+            ),
+            "record",
+        )
+
+    def test_arrival_signal_lamp_combinations(self):
+        original_led = getattr(button_send, "led", None)
+        try:
+            for signal, expected in (
+                ("ring_and_lamp", "on"),
+                ("ring_only", "off"),
+                ("lamp_only", "on"),
+                ("silent", "off"),
+            ):
+                with self.subTest(signal=signal):
+                    button_send.led = FakeLed()
+                    button_send._led_last = 0.0
+                    settings = self.settings(arrival_signal=signal)
+                    settings["quiet_hours"]["enabled"] = False
+                    with patch.object(button_send, "queued", return_value=["waiting.wav"]), patch.object(
+                        button_send.time, "monotonic", return_value=100.0
+                    ):
+                        button_send.refresh_led(force=True, settings=settings)
+                    self.assertEqual(button_send.led.state, expected)
+        finally:
+            button_send.led = original_led
+
+    def test_press_acknowledgement_is_generated_audibly(self):
+        self.assertEqual(button_send.BEEPS["nfc"][1:], button_send.BEEPS["press"][1:])
+        self.assertEqual(button_send.BEEPS["ready"][1:], ("1320", "0.24", "8"))
+        with patch.object(button_send.subprocess, "run") as run:
+            button_send.make_beeps()
+
+        press_command = run.call_args_list[0].args[0]
+        self.assertIn("sine=frequency=880:duration=0.40", press_command)
+        self.assertIn("volume=12dB", press_command)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is required")
+    def test_press_acknowledgement_waveform_meets_signal_acceptance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "press.wav")
+            with patch.object(
+                button_send,
+                "BEEPS",
+                {"press": (path, "880", "0.40", "12")},
+            ):
+                button_send.make_beeps()
+
+            with wave.open(path, "rb") as cue:
+                self.assertEqual(cue.getsampwidth(), 2)
+                sample_rate = cue.getframerate()
+                samples = struct.unpack(
+                    f"<{cue.getnframes()}h", cue.readframes(cue.getnframes())
+                )
+
+            duration_s = len(samples) / sample_rate
+            peak = max(abs(sample) for sample in samples)
+            rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+            self.assertGreaterEqual(duration_s, 0.39)
+            self.assertGreaterEqual(peak, 14000)
+            self.assertGreaterEqual(rms, 9000)
+
+            from messagebox.onboarding.nfc import TonePlayer
+            import subprocess
+
+            def run(command, **kwargs):
+                if command[0] == "ffmpeg":
+                    return subprocess.run(command, **kwargs)
+
+            TonePlayer(directory, run=run)("read")
+            with wave.open(os.path.join(directory, "read-v3.wav"), "rb") as setup_cue:
+                self.assertEqual(setup_cue.getframerate(), sample_rate)
+                self.assertEqual(setup_cue.readframes(setup_cue.getnframes()), struct.pack(f"<{len(samples)}h", *samples))
+
+    def test_press_acknowledgement_replaces_a_stale_generated_file(self):
+        with patch.object(button_send.os.path, "exists", return_value=True), patch.object(
+            button_send.subprocess, "run"
+        ) as run:
+            button_send.make_beeps()
+
+        self.assertEqual(run.call_count, len(button_send.BEEPS))
+        self.assertIn("-y", run.call_args_list[0].args[0])
+
+    def test_runtime_ready_cue_is_logged_once_and_audio_failure_is_non_fatal(self):
+        for result, event in (
+            (types.SimpleNamespace(returncode=0), "runtime_ready_cue"),
+            (types.SimpleNamespace(returncode=1), "runtime_ready_cue_unavailable"),
+        ):
+            with self.subTest(returncode=result.returncode), patch.object(
+                button_send, "beep", return_value=result
+            ) as beep, patch.object(button_send, "log_event") as log_event, patch.object(
+                button_send, "log"
+            ):
+                button_send.announce_runtime_ready()
+            beep.assert_called_once_with("ready")
+            self.assertEqual(log_event.call_args.args[0], event)
+
+    def test_legacy_press_cue_finishes_before_intent_is_returned(self):
+        button = types.SimpleNamespace(is_pressed=True)
+        with patch.object(button_send, "button", button, create=True), patch.object(
+            button_send, "beep", side_effect=lambda _name: setattr(button, "is_pressed", False)
+        ) as beep, patch.object(button_send, "log_event"):
+            intent = button_send.acknowledge_and_classify_legacy_press(
+                pressed_at=button_send.time.monotonic()
+            )
+        beep.assert_called_once_with("press")
+        self.assertEqual(intent, "play")
+
+    def test_elapsed_press_cue_starts_recording_without_an_extra_wait(self):
+        sleeps = []
+        intent = button_send.wait_for_hold_intent(
+            lambda: True,
+            button_send.MIN_HOLD_S,
+            button_send.POLL_S,
+            started_at=10.0,
+            monotonic=lambda: 10.0 + button_send.MIN_HOLD_S,
+            sleeper=sleeps.append,
+        )
+        self.assertEqual(intent, "record")
+        self.assertEqual(sleeps, [])
+
+    def record_hold_and_release(self, write_capture, release_at=1.5, context=None):
+        """Drive one hold-and-release take whose button opens at ``release_at``."""
+        clock = [0.0]
+
+        class HeldButton:
+            @property
+            def is_pressed(self):
+                return clock[0] < release_at
+
+        button = HeldButton()
+
+        class Recorder:
+            def __init__(self, args):
+                write_capture(args[-1])
+
+            def send_signal(self, _signal):
+                pass
+
+            def wait(self):
+                pass
+
+        context = context or {"contact": {"jid": "recipient"}, "via_card": False}
+        with tempfile.TemporaryDirectory() as outbox:
+            store = button_send.OutboxStore(outbox)
+            with patch.object(button_send, "OUTBOX_DIR", outbox), patch.object(
+                button_send, "button", button, create=True
+            ), patch.object(button_send, "led", FakeLed(), create=True), patch.object(
+                button_send, "claim_fresh_card_intent", return_value=("none", None)
+            ), patch.object(
+                button_send, "acknowledge_and_classify_legacy_press", return_value="record"
+            ), patch.object(
+                button_send, "recording_recipient_context", return_value=context
+            ), patch.object(button_send, "outbox_store", store), patch.object(
+                button_send, "blast_recipients", return_value=("a", "b")
+            ), patch.object(button_send, "ensure_nfc_confirmation", return_value=True), patch.object(
+                button_send, "log_event"
+            ), patch.object(button_send, "presence"), patch.object(
+                button_send, "bind_legacy_job_recipient"
+            ), patch.object(button_send, "log"), patch.object(
+                button_send.subprocess, "Popen", side_effect=Recorder
+            ), patch.object(
+                button_send.time, "monotonic", side_effect=lambda: clock[0]
+            ), patch.object(
+                button_send.time,
+                "sleep",
+                side_effect=lambda s: clock.__setitem__(0, clock[0] + s),
+            ):
+                button_send.record_and_send_legacy({"max_recording_seconds": 60})
+            if context["contact"]["jid"] == button_send.BLAST_JID:
+                return os.listdir(outbox), store.jobs()
+            names = sorted(os.listdir(outbox))
+            self.assertEqual(len(names), 1, names)
+            self.assertTrue(names[0].endswith(".wav"))
+            return Path(outbox, names[0]).read_bytes(), names[0]
+
+    def test_hold_and_release_drops_the_release_thump(self):
+        def capture(path):
+            with wave.open(path, "wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(48000)
+                out.writeframes(b"\x01\x00" * 48000 * 2)
+
+        data, name = self.record_hold_and_release(capture)
+        with tempfile.NamedTemporaryFile(suffix=".wav") as copy:
+            copy.write(data)
+            copy.flush()
+            with wave.open(copy.name) as result:
+                duration = result.getnframes() / result.getframerate()
+        self.assertAlmostEqual(duration, 1.5 - button_send.RELEASE_TRIM_S, delta=0.01)
+        self.assertTrue(name.endswith(f"-{duration:.1f}.wav"), name)
+
+    def test_blast_hold_and_release_becomes_one_trimmed_blast_job(self):
+        def capture(path):
+            with wave.open(path, "wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(48000)
+                out.writeframes(b"\x01\x00" * 48000 * 2)
+
+        blast = {"contact": {"jid": button_send.BLAST_JID, "label": "Everyone"}, "uid": "04:A1", "via_card": True}
+        names, jobs = self.record_hold_and_release(capture, context=blast)
+        self.assertEqual([job.recipient for job in jobs], [button_send.BLAST_JID])
+        self.assertEqual(jobs[0].flow_kind, "blast")
+        self.assertAlmostEqual(jobs[0].duration, 1.5 - button_send.RELEASE_TRIM_S, delta=0.01)
+        self.assertFalse([name for name in names if name.endswith((".wav", ".part"))], names)
+
+    def test_unreadable_capture_is_sent_untrimmed(self):
+        raw = b"not a wav header"
+        data, _name = self.record_hold_and_release(lambda path: Path(path).write_bytes(raw))
+        self.assertEqual(data, raw)
+
+
+if __name__ == "__main__":
+    unittest.main()

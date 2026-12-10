@@ -1,0 +1,17 @@
+[Unit]
+Description=Apply one Button Box shutdown or reboot request
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/messagebox
+Environment=PYTHONPATH=/opt/messagebox
+ExecStart=/usr/bin/python3 -m messagebox.power
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/messagebox-settings
+RestrictAddressFamilies=AF_UNIX
+LimitCORE=0

@@ -1,0 +1,17 @@
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "timestamp": 1700054053918,
+    "results": [
+      {
+        "recipientAddress": {
+          "uuid": "00000000-0000-4000-8000-000000000001",
+          "number": "+15550000002",
+          "username": null
+        },
+        "type": "SUCCESS"
+      }
+    ]
+  },
+  "id": "spike"
+}

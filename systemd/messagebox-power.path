@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for Button Box shutdown and reboot requests
+
+[Path]
+PathExists=/var/lib/messagebox-settings/power-request.json
+Unit=messagebox-power.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,24 @@
+[Unit]
+Description=Button Box Signal connection (signal-cli daemon)
+After=network-online.target
+Wants=network-online.target
+PartOf=messagebox.target messagebox-onboarding-voice.target
+
+[Service]
+User=messagebox
+Group=messagebox
+# Other Button Box services reach the daemon at /run/messagebox-signal/socket.
+RuntimeDirectory=messagebox-signal
+RuntimeDirectoryMode=0700
+WorkingDirectory=/var/lib/messagebox
+EnvironmentFile=/etc/messagebox/env
+Environment=HOME=/var/lib/messagebox
+Environment=PYTHONPATH=/opt/messagebox
+UMask=0077
+ExecStartPre=/usr/bin/test -x /usr/local/bin/signal-cli
+ExecStart=/usr/bin/python3 -m messagebox.signal_backend daemon
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=messagebox.target

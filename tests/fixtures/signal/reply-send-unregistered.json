@@ -1,0 +1,23 @@
+{
+  "jsonrpc": "2.0",
+  "error": {
+    "code": -1,
+    "message": "<message-1>",
+    "data": {
+      "response": {
+        "timestamp": 1700054090635,
+        "results": [
+          {
+            "recipientAddress": {
+              "uuid": "00000000-0000-4000-8000-000000000002",
+              "number": null,
+              "username": null
+            },
+            "type": "UNREGISTERED_FAILURE"
+          }
+        ]
+      }
+    }
+  },
+  "id": "spike"
+}

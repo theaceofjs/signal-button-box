@@ -1,0 +1,24 @@
+{
+  "jsonrpc": "2.0",
+  "method": "receive",
+  "params": {
+    "subscription": 0,
+    "result": {
+      "envelope": {
+        "source": "+15550000006",
+        "sourceNumber": "+15550000006",
+        "sourceUuid": "00000000-0000-4000-8000-000000000001",
+        "sourceName": "<sourceName-2>",
+        "sourceDevice": 1,
+        "timestamp": 1700053961452,
+        "serverReceivedTimestamp": 1700053960825,
+        "serverDeliveredTimestamp": 1700053960845,
+        "typingMessage": {
+          "action": "STARTED",
+          "timestamp": 1700053961452
+        }
+      },
+      "account": "00000000-0000-4000-8000-000000000003"
+    }
+  }
+}

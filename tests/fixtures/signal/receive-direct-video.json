@@ -1,0 +1,43 @@
+{
+  "jsonrpc": "2.0",
+  "method": "receive",
+  "params": {
+    "subscription": 0,
+    "result": {
+      "envelope": {
+        "source": "00000000-0000-4000-8000-000000000001",
+        "sourceNumber": null,
+        "sourceUuid": "00000000-0000-4000-8000-000000000001",
+        "sourceName": "<sourceName-2>",
+        "sourceDevice": 1,
+        "timestamp": 1700053763494,
+        "serverReceivedTimestamp": 1700053762994,
+        "serverDeliveredTimestamp": 1700053763007,
+        "dataMessage": {
+          "timestamp": 1700053763494,
+          "message": null,
+          "expiresInSeconds": 0,
+          "isExpirationUpdate": false,
+          "viewOnce": false,
+          "isEndSession": false,
+          "isProfileKeyUpdate": false,
+          "hasProfileKey": true,
+          "attachments": [
+            {
+              "contentType": "video/mp4",
+              "filename": null,
+              "id": "fixtureAttachment04.mp4",
+              "size": 709221,
+              "width": 720,
+              "height": 1280,
+              "caption": null,
+              "uploadTimestamp": 1700053762549,
+              "isVoiceNote": false
+            }
+          ]
+        }
+      },
+      "account": "00000000-0000-4000-8000-000000000003"
+    }
+  }
+}

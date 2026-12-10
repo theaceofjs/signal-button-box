@@ -1,0 +1,31 @@
+{
+  "jsonrpc": "2.0",
+  "method": "receive",
+  "params": {
+    "subscription": 0,
+    "result": {
+      "envelope": {
+        "source": "+15550000006",
+        "sourceNumber": "+15550000006",
+        "sourceUuid": "00000000-0000-4000-8000-000000000001",
+        "sourceName": "<sourceName-2>",
+        "sourceDevice": 1,
+        "timestamp": 1700054064232,
+        "serverReceivedTimestamp": 1700054063614,
+        "serverDeliveredTimestamp": 1700054063647,
+        "receiptMessage": {
+          "when": 1700054064232,
+          "isDelivery": false,
+          "isRead": true,
+          "isViewed": false,
+          "timestamps": [
+            1700053986239,
+            1700054053918,
+            1700054059676
+          ]
+        }
+      },
+      "account": "00000000-0000-4000-8000-000000000003"
+    }
+  }
+}

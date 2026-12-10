@@ -1,0 +1,19 @@
+[Unit]
+Description=Button Box incoming voice note receiver
+After=network-online.target messagebox-sync.service
+Wants=network-online.target
+PartOf=messagebox.target messagebox-onboarding-voice.target
+
+[Service]
+User=messagebox
+Group=messagebox
+WorkingDirectory=/opt/messagebox
+EnvironmentFile=/etc/messagebox/env
+Environment=HOME=/var/lib/messagebox
+UMask=0077
+ExecStart=/usr/bin/python3 -m messagebox.voicepoll
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=messagebox.target

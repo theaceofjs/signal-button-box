@@ -1,0 +1,1759 @@
+#!/usr/bin/env python3
+"""Button Box physical-button service with caregiver-selectable interaction."""
+
+import hashlib
+import json
+import os
+import queue
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import wave
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from gpiozero import Button, LED
+
+from messagebox.guided_reply import (
+    EnergyVAD,
+    GuidedSession,
+    OutboxStore,
+    RecordingResult,
+    claim_inbox_file,
+    discard_held_playback_press,
+    invalid_prompt_files,
+    raw_pcm_to_trimmed_wav,
+    recover_inflight_files,
+    release_inbox_file,
+    should_ring_after_unsent_session,
+)
+from messagebox.keyboard_button import KeyboardButton
+from messagebox.played_history import archive_played_file, recent_reply_recipient
+from messagebox import signal_backend
+from messagebox.listened_receipts import AnnouncementGate, ReceiptStore
+from messagebox.signal_backend import SignalError
+from messagebox import contact_ringtones, sent_history
+from messagebox.contacts import BLAST_JID, ContactError, ContactStore, has_cards
+from messagebox.nfc_state import AnnouncementStore, NfcError, active_selection, claim_selection
+from messagebox.runtime_paths import APP_DIR, OUTBOX_DIR as DEFAULT_OUTBOX_DIR
+from messagebox.runtime_paths import QUEUE_DIR as DEFAULT_QUEUE_DIR
+from messagebox.runtime_paths import (
+    CONTACTS_FILE,
+    NFC_ANNOUNCEMENT_FILE,
+    NFC_HEALTH_FILE,
+    NFC_SELECTION_FILE,
+    RUNTIME_DIR,
+    STATE_DIR as DEFAULT_STATE_DIR,
+)
+from messagebox.settings import SettingsReader, ringtone_path
+
+
+MIC_DEV = os.environ.get("MSGBOX_MIC_DEV", "plughw:CARD=Device,DEV=0")
+SPK_DEV = os.environ.get("MSGBOX_SPK_DEV", "plughw:CARD=Device_1,DEV=0")
+SPEAKER_CARD = os.environ.get("MSGBOX_SPEAKER_CARD", "Device")
+SPEAKER_CONTROL = os.environ.get("MSGBOX_SPEAKER_CONTROL", "PCM")
+BUTTON_PIN = int(os.environ.get("MSGBOX_BUTTON_PIN", "17"))
+LED_PIN = int(os.environ.get("MSGBOX_LED_PIN", "26"))
+# Development stand-in: an evdev keyboard device replaces the GPIO button.
+BUTTON_INPUT = os.environ.get("MSGBOX_BUTTON_INPUT", "")
+BUTTON_KEY = int(os.environ.get("MSGBOX_BUTTON_KEY", "57"))
+QUEUE_DIR = str(DEFAULT_QUEUE_DIR)
+OUTBOX_DIR = str(DEFAULT_OUTBOX_DIR)
+STATE_DIR = str(DEFAULT_STATE_DIR)
+TEMP_DIR = os.path.join(str(RUNTIME_DIR), "guided-reply-tmp")
+EVENTS_FILE = os.path.join(STATE_DIR, "events.jsonl")
+LISTENED_DIR = os.path.join(STATE_DIR, "listened-receipts")
+LISTENED_FALLBACK_WAV = os.environ.get(
+    "MSGBOX_LISTENED_FALLBACK_WAV",
+    str(APP_DIR / "sounds" / "listen-receipts" / "someone-listened.wav"),
+)
+SEND_SUCCESS_WAV = str(APP_DIR / "sounds" / "feedback" / "sent-swoosh.wav")
+send_success_notices = queue.SimpleQueue()
+
+LISTENED_POLL_S = float(os.environ.get("MSGBOX_LISTENED_POLL_S", "0.2"))
+LISTENED_RETRY_S = float(os.environ.get("MSGBOX_LISTENED_RETRY_S", "30"))
+RING_REQUEST_FILE = str(RUNTIME_DIR / "ring-request")
+NFC_SELECTION_TTL_S = float(os.environ.get("MSGBOX_NFC_SELECTION_TTL_S", "30"))
+NFC_ANNOUNCEMENT_POLL_S = float(
+    os.environ.get("MSGBOX_NFC_ANNOUNCEMENT_POLL_S", "0.1")
+)
+NFC_HEALTH_MAX_AGE_S = float(os.environ.get("MSGBOX_NFC_HEALTH_MAX_AGE_S", "5"))
+PLACE_TOKEN_WAV = os.environ.get(
+    "MSGBOX_PLACE_TOKEN_WAV",
+    str(APP_DIR / "sounds" / "nfc" / "place-token.wav"),
+)
+GUIDED_SILENCE_SECONDS = float(os.environ.get("MSGBOX_GUIDED_SILENCE_SECONDS", "20"))
+PROMPT_DIR = Path(
+    os.environ.get(
+        "MSGBOX_PROMPT_DIR",
+        str(APP_DIR / "sounds" / "guided-reply"),
+    )
+)
+PROMPTS = {
+    "reply": PROMPT_DIR / "reply-countdown.wav",
+    "standalone": PROMPT_DIR / "standalone-countdown.wav",
+    "send": PROMPT_DIR / "press-to-send.wav",
+    "delete_warning": PROMPT_DIR / "delete-warning.wav",
+    "not_sent": PROMPT_DIR / "not-sent.wav",
+}
+
+# Quiet hours: lamp dark, no ringtone (messages still queue; a deliberate press
+# still plays). Overnight arrivals do not ring when quiet hours end.
+RING_PHRASE = [
+    (True, 1.2),
+    (True, 1.6),
+    (False, 0.4),
+    (True, 1.2),
+    (True, 1.6),
+    (False, 0.6),
+] * 3
+# The audible press acknowledgement doubles as the hold-intent window. A press
+# released while the cue plays remains a playback tap; a press still held when
+# it ends starts capture immediately after the speaker is quiet.
+MIN_HOLD_S = 0.4
+POLL_S = 0.005
+SETTLE_OPEN_S = 0.5
+CONFIRM_PRESS_S = 0.08
+CONFIRM_RELEASE_S = 0.2
+# The button's mechanical release thump starts at contact open and the
+# recording lags the wall clock by arecord's startup (~70 ms measured on the
+# reference box), so hold-and-release captures are cut this far before the
+# first observed open. Tuned for the cardboard prototype, whose walls ring on
+# release; re-measure and remove or shrink this in the permanent enclosure.
+RELEASE_TRIM_S = 0.15
+LED_REFRESH_S = 0.5
+SEND_FAIL_BEEP_AT = 3
+BEEPS = {
+    # The press acknowledgement must survive room noise and the start of the
+    # following prompt. The old 70 ms tone at ffmpeg's default level was not
+    # audible in a real-box acoustic test.
+    "press": (str(RUNTIME_DIR / "beep-press.wav"), "880", "0.40", "12"),
+    "nfc": (str(RUNTIME_DIR / "beep-nfc.wav"), "880", "0.40", "12"),
+    "ready": (str(RUNTIME_DIR / "beep-ready.wav"), "1320", "0.24", "8"),
+    "fail": (str(RUNTIME_DIR / "beep-fail.wav"), "220", "0.6", "0"),
+}
+
+
+def log(msg):
+    print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+
+
+def log_event(event_type, **fields):
+    """Append content-free operational events; audio is never inspected/logged."""
+    try:
+        fields["type"] = event_type
+        fields["ts"] = time.time()
+        os.makedirs(os.path.dirname(EVENTS_FILE), exist_ok=True)
+        with open(EVENTS_FILE, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(fields, sort_keys=True) + "\n")
+    except Exception as exc:
+        log(f"event log error: {exc}")
+
+
+def quiet_hours(settings=None, now=None):
+    settings = settings or caregiver_settings()
+    quiet = settings["quiet_hours"]
+    if not quiet["enabled"]:
+        return False
+    current = now or datetime.now(ZoneInfo(settings["timezone"]))
+    minute = current.hour * 60 + current.minute
+    start_hour, start_minute = (int(value) for value in quiet["start"].split(":"))
+    end_hour, end_minute = (int(value) for value in quiet["end"].split(":"))
+    start = start_hour * 60 + start_minute
+    end = end_hour * 60 + end_minute
+    if start == end:
+        return True
+    if start < end:
+        return start <= minute < end
+    return minute >= start or minute < end
+
+
+_applied_volume_revision = None
+
+
+def apply_master_volume(settings=None):
+    global _applied_volume_revision
+    settings = settings or caregiver_settings()
+    if settings["revision"] == _applied_volume_revision:
+        return True
+    result = subprocess.run(
+        [
+            "amixer",
+            "-q",
+            "-c",
+            SPEAKER_CARD,
+            "sset",
+            SPEAKER_CONTROL,
+            f'{settings["master_volume_percent"]}%',
+            "unmute",
+        ],
+        check=False,
+    )
+    if result.returncode == 0:
+        _applied_volume_revision = settings["revision"]
+        return True
+    return False
+
+
+def make_beeps():
+    for path, frequency, duration, gain_db in BEEPS.values():
+        # These files are generated assets, so rewrite them at startup. Keeping
+        # an existing file would silently retain an older duration or gain after
+        # a software update.
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency={frequency}:duration={duration}",
+                "-filter:a",
+                f"volume={gain_db}dB",
+                path,
+            ],
+            check=True,
+        )
+
+
+def beep(name):
+    return subprocess.run(["aplay", "-q", "-D", SPK_DEV, BEEPS[name][0]])
+
+
+def announce_runtime_ready():
+    """Signal readiness once without making audio availability a boot gate."""
+    try:
+        result = beep("ready")
+        if result.returncode != 0:
+            raise subprocess.CalledProcessError(result.returncode, "aplay")
+        log_event("runtime_ready_cue")
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"runtime ready cue unavailable: {exc}")
+        log_event("runtime_ready_cue_unavailable", error=type(exc).__name__)
+
+
+def acknowledge_guided_press(action, session_id=None):
+    """Give immediate, content-free feedback for each actionable press."""
+    beep("press")
+    fields = {"action": action}
+    if session_id:
+        fields["session_id"] = session_id
+    log_event("guided_press", **fields)
+
+
+def queued():
+    try:
+        return sorted(name for name in os.listdir(QUEUE_DIR) if name.endswith(".wav"))
+    except FileNotFoundError:
+        return []
+
+
+def legacy_outbox_files():
+    try:
+        return sorted(name for name in os.listdir(OUTBOX_DIR) if name.endswith(".wav"))
+    except FileNotFoundError:
+        return []
+
+
+_recording = False
+_guided_active = False
+outbox_store = None
+receipt_store = None
+announcement_gate = AnnouncementGate(LISTENED_POLL_S, LISTENED_RETRY_S)
+nfc_announcement_store = AnnouncementStore(NFC_ANNOUNCEMENT_FILE)
+_last_nfc_announcement_poll = 0.0
+settings_reader = SettingsReader()
+
+
+def caregiver_settings():
+    return settings_reader.snapshot()
+
+
+def current_recipient_context(*, claim=False):
+    """Resolve standalone routing from an authoritative contacts snapshot."""
+    try:
+        document = ContactStore(CONTACTS_FILE).load()
+        contacts = document["contacts"]
+        if has_cards(document):
+            try:
+                if time.time() - os.stat(NFC_HEALTH_FILE).st_mtime > NFC_HEALTH_MAX_AGE_S:
+                    log("recipient unavailable: NFC reader health is stale")
+                    return None
+            except OSError:
+                log("recipient unavailable: NFC reader health is unavailable")
+                return None
+            resolver = claim_selection if claim else active_selection
+            selection_existed = Path(NFC_SELECTION_FILE).exists()
+            context = resolver(
+                CONTACTS_FILE,
+                NFC_SELECTION_FILE,
+                max_age=NFC_SELECTION_TTL_S,
+            )
+            if context is not None:
+                return {
+                    "contact": context["contact"],
+                    "uid": context["uid"],
+                    "via_card": True,
+                }
+            if selection_existed:
+                log("recipient unavailable: stale card selection")
+                return None
+            if nfc_announcement_store.pending_action() in {"unknown", "invalid"}:
+                log("recipient unavailable: unrecognized card presentation")
+                return None
+        default_recipient = document["default_recipient"]
+        if default_recipient is None:
+            log("recipient unavailable: no default configured")
+            return None
+        contact = contacts.get(default_recipient)
+        if contact is None:
+            log("recipient unavailable: default is invalid")
+            return None
+        return {
+            "contact": {"jid": default_recipient, **contact},
+            "via_card": False,
+        }
+    except (ContactError, NfcError, OSError) as exc:
+        log(f"contact routing unavailable: {exc}")
+        return None
+
+
+def claim_fresh_card_intent():
+    """Claim a fresh card selection before choosing inbound playback.
+
+    The state distinguishes no scan, an already-stale scan, a claimed valid
+    scan, and a valid scan that became invalid during the claim. Callers use
+    that distinction to preserve normal playback while failing closed for
+    outbound routing and claim races.
+    """
+    if not Path(NFC_SELECTION_FILE).exists():
+        return "none", None
+    pending = current_recipient_context(claim=False)
+    if pending is None or not pending["via_card"]:
+        # Consume stale state so it cannot keep blocking later interactions.
+        current_recipient_context(claim=True)
+        return "stale", None
+    claimed = current_recipient_context(claim=True)
+    if claimed is None or not claimed["via_card"]:
+        log_event("nfc_selection_expired")
+        return "expired", None
+    return "claimed", claimed
+
+
+def nfc_idle_routing_is_safe(document):
+    """Reject recent/default routing while fitted NFC state is unsafe."""
+    if not has_cards(document):
+        return True
+    try:
+        if time.time() - os.stat(NFC_HEALTH_FILE).st_mtime > NFC_HEALTH_MAX_AGE_S:
+            log("recipient unavailable: NFC reader health is stale")
+            return False
+    except OSError:
+        log("recipient unavailable: NFC reader health is unavailable")
+        return False
+    if nfc_announcement_store.pending_action() in {"unknown", "invalid"}:
+        log("recipient unavailable: unrecognized card presentation")
+        return False
+    return True
+
+
+def recording_recipient_context():
+    """Prefer the exact recently played sender, then the configured default."""
+    try:
+        document = ContactStore(CONTACTS_FILE).load()
+    except (ContactError, OSError):
+        return None
+    contacts = document["contacts"]
+    # A presentation that arrives after the initial press check still owns the
+    # interaction. Invalid or unsafe card state must never fall through to a
+    # recent sender.
+    if Path(NFC_SELECTION_FILE).exists():
+        return current_recipient_context(claim=True)
+    if not nfc_idle_routing_is_safe(document):
+        return None
+
+    route_state, recipient = recent_reply_recipient(QUEUE_DIR, contacts)
+    if Path(NFC_SELECTION_FILE).exists():
+        return current_recipient_context(claim=True)
+    if not nfc_idle_routing_is_safe(document):
+        return None
+    if route_state == "route":
+        return {
+            "contact": {"jid": recipient, **contacts[recipient]},
+            "via_card": False,
+            "via_recent_reply": True,
+        }
+    if route_state == "blocked":
+        log("recipient unavailable: recent reply route is no longer valid")
+        return None
+    return current_recipient_context(claim=True)
+
+
+def routing_mode():
+    """Describe startup routing without exposing a contact JID."""
+    try:
+        document = ContactStore(CONTACTS_FILE).load()
+    except (ContactError, OSError) as exc:
+        log(f"contact routing unavailable: {exc}")
+        return "unavailable"
+    if not document["contacts"]:
+        return "no_contacts"
+    if document["default_recipient"] is None:
+        return "no_default"
+    return "default_recipient"
+
+
+def wait_for_hold_intent(
+    is_pressed,
+    minimum_hold_s,
+    poll_s,
+    *,
+    started_at=None,
+    monotonic=time.monotonic,
+    sleeper=time.sleep,
+):
+    """Classify the shared button before resolving or claiming a recipient."""
+    if minimum_hold_s <= 0 or poll_s <= 0:
+        raise ValueError("button timing values must be positive")
+    started = monotonic() if started_at is None else started_at
+    while monotonic() - started < minimum_hold_s:
+        if not is_pressed():
+            return "play"
+        sleeper(poll_s)
+    return "record" if is_pressed() else "play"
+
+
+def acknowledge_and_classify_legacy_press(pressed_at=None):
+    """Acknowledge the initial press, then classify it after the cue ends."""
+    started = time.monotonic() if pressed_at is None else pressed_at
+    beep("press")
+    log_event("legacy_press")
+    return wait_for_hold_intent(
+        lambda: button.is_pressed,
+        MIN_HOLD_S,
+        POLL_S,
+        started_at=started,
+    )
+
+
+def prompt_for_token():
+    """Refuse outbound recording without leaking the previous selection."""
+    log_event("nfc_token_required")
+    if os.path.isfile(PLACE_TOKEN_WAV):
+        subprocess.run(["aplay", "-q", "-D", SPK_DEV, PLACE_TOKEN_WAV], check=False)
+    else:
+        log(f"place-token prompt missing: {PLACE_TOKEN_WAV}")
+        beep("fail")
+
+
+def block_unavailable_recipient():
+    """Give safe feedback without treating an unconfigured box as card-ready."""
+    mode = routing_mode()
+    log_event("recipient_required", routing_mode=mode)
+    if mode in {"card_selection", "default_recipient"}:
+        if play_pending_nfc_announcement(force=True) != "unknown":
+            if mode == "card_selection":
+                prompt_for_token()
+            else:
+                beep("fail")
+    else:
+        beep("fail")
+
+
+def _play_nfc_prompt(uid, action, card_clip):
+    beeped = False
+    if caregiver_settings()["nfc_confirmation_beep"]:
+        beep("nfc")
+        beeped = True
+    card_clip = os.path.expanduser(card_clip)
+    if card_clip and os.path.isfile(card_clip):
+        played = subprocess.run(
+            ["aplay", "-q", "-D", SPK_DEV, card_clip], check=False
+        ).returncode == 0
+        mode = "spoken"
+    elif beeped and action in ("recognized", "selected", "enrolled"):
+        played = True
+        mode = "beep"
+    else:
+        played = False
+        mode = "missing"
+        log(f"NFC announcement clip missing: {card_clip or '(not configured)'}")
+    log_event("nfc_announced", action=action, played=played, mode=mode)
+    if played:
+        nfc_announcement_store.acknowledge(uid)
+    else:
+        nfc_announcement_store.clear_acknowledgement()
+        beep("fail")
+    return played
+
+
+def play_pending_nfc_announcement(*, force=False, expected_uid=None):
+    """Play at most one reader request while this process exclusively owns audio."""
+    global _last_nfc_announcement_poll
+    now = time.monotonic()
+    if not force and now - _last_nfc_announcement_poll < NFC_ANNOUNCEMENT_POLL_S:
+        return False
+    _last_nfc_announcement_poll = now
+    request = nfc_announcement_store.take()
+    if request is None:
+        return None
+    if expected_uid is not None and request["uid"] != expected_uid:
+        return None
+    return request["action"] if _play_nfc_prompt(
+        request["uid"], request["action"], request["prompt"]
+    ) else None
+
+
+def ensure_nfc_confirmation(context):
+    """Require successful feedback for this selected tag."""
+    uid = context.get("uid")
+    if uid is None or nfc_announcement_store.is_acknowledged(uid):
+        return True
+    if play_pending_nfc_announcement(force=True, expected_uid=uid):
+        return True
+    contact = context["contact"]
+    return _play_nfc_prompt(uid, "selected", contact.get("card_clip", ""))
+
+
+def legacy_job_recipient(path):
+    """Use only the recipient snapshot bound at recording time."""
+    try:
+        with open(path + ".json", encoding="utf-8") as handle:
+            recipient = json.load(handle).get("recipient")
+        if signal_backend.valid_recipient(recipient):
+            return recipient
+    except (OSError, AttributeError, ValueError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def bind_legacy_job_recipient(path, recipient):
+    """Persist routing before the WAV becomes visible to the sender thread."""
+    metadata_path = path + ".json"
+    temporary_path = metadata_path + ".part"
+    with open(temporary_path, "w", encoding="utf-8") as handle:
+        json.dump({"version": 1, "recipient": recipient}, handle, sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary_path, metadata_path)
+
+
+def track_sent_for_receipts(sent_timestamp, recipient, *, local_message_id, flow):
+    """Persist the Signal message ID after acceptance without risking a duplicate send."""
+    remote_id = str(sent_timestamp)
+    try:
+        tracked = receipt_store.track_sent(
+            remote_id,
+            recipient,
+            local_message_id=local_message_id,
+            flow=flow,
+        )
+    except Exception as exc:
+        tracked = False
+        log(f"receipt tracking error after accepted send: {type(exc).__name__}")
+    if not tracked:
+        log_event(
+            "listen_tracking_unavailable",
+            message_id=local_message_id,
+            flow=flow,
+            reason="persist_failed",
+        )
+        return None
+    return remote_id
+
+
+def convert_voice(source, target):
+    """Encode a recording as mono AAC in M4A, the format phones use for voice notes."""
+    return subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(source),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "48k",
+            "-ar",
+            "44100",
+            "-ac",
+            "1",
+            "-movflags",
+            "+faststart",
+            str(target),
+        ]
+    )
+
+
+def send_voice(voice, recipient):
+    """Return ``(timestamp, None)`` on acceptance, else ``(None, SignalError)``."""
+    try:
+        return signal_backend.send_voice(voice, recipient), None
+    except SignalError as exc:
+        log_event("send_attempt_failed", reason=exc.reason, maybe_sent=exc.maybe_sent)
+        return None, exc
+
+
+def send_legacy_outbox_file(fname):
+    """Keep pre-feature durable WAV jobs working with the family-group target."""
+    path = os.path.join(OUTBOX_DIR, fname)
+    metadata_path = path + ".json"
+    recipient = legacy_job_recipient(path)
+    if not recipient:
+        log(f"legacy send blocked for {fname}: no bound recipient")
+        log_event("send_blocked", flow="legacy", reason="missing_recipient")
+        return False
+    voice = os.path.join(TEMP_DIR, f"legacy-{uuid.uuid4().hex}.m4a")
+    duration = wait_s = None
+    try:
+        milliseconds, _, raw_duration = fname[:-4].partition("-")
+        wait_s = round(time.time() - int(milliseconds) / 1000, 1)
+        duration = float(raw_duration)
+    except ValueError:
+        pass
+    converted = convert_voice(path, voice)
+    if converted.returncode != 0:
+        try:
+            os.remove(voice)
+        except OSError:
+            pass
+        bad = os.path.join(OUTBOX_DIR, ".bad")
+        os.makedirs(bad, exist_ok=True)
+        os.rename(path, os.path.join(bad, fname))
+        if os.path.exists(metadata_path):
+            os.replace(metadata_path, os.path.join(bad, fname + ".json"))
+        log(f"ffmpeg failed on legacy {fname} - moved to .bad")
+        log_event("send_failed", flow="legacy", reason="convert")
+        return True
+    # Like the wacli path before it, a failed legacy send retries; an ambiguous
+    # timeout can therefore duplicate a message rather than lose it.
+    sent, _error = send_voice(voice, recipient)
+    try:
+        os.remove(voice)
+    except OSError:
+        pass
+    if sent is not None:
+        remote_id = track_sent_for_receipts(
+            sent,
+            recipient,
+            local_message_id=fname,
+            flow="legacy",
+        )
+        remember_sent(path, recipient, entry_id=fname[:-4], flow="legacy")
+        os.remove(path)
+        try:
+            os.remove(metadata_path)
+        except FileNotFoundError:
+            pass
+        send_success_notices.put(time.monotonic())
+        log(f"SENT legacy {fname} (queued {wait_s}s)")
+        log_event(
+            "sent",
+            flow="legacy",
+            message_id=fname,
+            target=recipient,
+            dur=duration,
+            queue_wait_s=wait_s,
+            remote_id=remote_id,
+        )
+        return True
+    log(f"legacy send failed for {fname}; will retry")
+    log_event("send_retry", flow="legacy", message_id=fname, target=recipient)
+    return False
+
+
+def remember_sent(audio_path, recipient, *, entry_id, flow):
+    """Keep a sent recording for the dashboard; never affects the send."""
+    try:
+        sent_history.record_sent(
+            OUTBOX_DIR, audio_path, recipient, entry_id=entry_id, flow=flow
+        )
+    except (OSError, ValueError) as exc:
+        log(f"sent history not saved: {type(exc).__name__}")
+
+
+def sent_entry_id(job):
+    # Every child of one Blast shares the parent's recording and entry.
+    if job.flow_kind == "blast":
+        return job.message_id.rsplit("-", 1)[0]
+    return job.message_id
+
+
+def blast_recipients():
+    """Every approved recipient, or None when the list can't be read.
+
+    A Blast never falls back to a default: an unreadable list blocks it.
+    """
+    try:
+        return ContactStore(CONTACTS_FILE).allowed_jids()
+    except (ContactError, OSError) as exc:
+        log(f"blast recipients unavailable: {exc}")
+        return None
+
+
+def blast_child_id(message_id, recipient):
+    # Derived from the recipient, not its position, so repeating a split after
+    # a crash, or after a contact is added, never rebinds an ID to another chat.
+    digest = hashlib.sha256(recipient.encode("utf-8")).hexdigest()[:12]
+    return f"{message_id}-{digest}"
+
+
+def split_blast_job(job):
+    """Replace one Blast job with a pending job per approved recipient.
+
+    The split finishes before any child is sent, and approving an existing ID
+    is a no-op, so a crash mid-split repeats safely without duplicate sends.
+    """
+    recipients = blast_recipients()
+    if recipients is None:
+        log_event("outbox_retry", message_id=job.message_id, flow="blast")
+        return False
+    if not recipients:
+        outbox_store.set_state(job, "failed")
+        log_event("outbox_failed", message_id=job.message_id, flow="blast", reason="no_recipients")
+        return True
+    children = []
+    for recipient in recipients:
+        child = outbox_store.approve(
+            str(job.audio_path),
+            recipient,
+            "blast",
+            job.duration,
+            message_id=blast_child_id(job.message_id, recipient),
+        )
+        children.append(child.message_id)
+    log_event("blast_split", message_id=job.message_id, children=children)
+    outbox_store.complete(job)
+    return True
+
+
+def send_guided_job(job):
+    """Send only to the recipient stored atomically with this approved audio."""
+    if job.recipient == BLAST_JID:
+        return split_blast_job(job)
+    voice = os.path.join(TEMP_DIR, f"guided-{uuid.uuid4().hex}.m4a")
+    converted = convert_voice(job.audio_path, voice)
+    if converted.returncode != 0:
+        try:
+            os.remove(voice)
+        except OSError:
+            pass
+        outbox_store.set_state(job, "failed", increment_attempts=True)
+        log_event(
+            "outbox_failed",
+            message_id=job.message_id,
+            flow=job.flow_kind,
+            target=job.recipient,
+            reason="convert",
+        )
+        log(f"guided conversion failed {job.message_id}; retained for parent")
+        return True
+
+    # Persist 'sending' before crossing the external side-effect boundary.  A
+    # crash from here until completion becomes uncertain on restart, never an
+    # automatic duplicate resend.
+    job = outbox_store.set_state(job, "sending", increment_attempts=True)
+    sent, error = send_voice(voice, job.recipient)
+    try:
+        os.remove(voice)
+    except OSError:
+        pass
+    if sent is None and error is not None and error.maybe_sent:
+        # Signal may have delivered it; a parent decides instead of a resend.
+        outbox_store.set_state(job, "uncertain")
+        log_event(
+            "outbox_uncertain",
+            message_id=job.message_id,
+            flow=job.flow_kind,
+            target=job.recipient,
+        )
+        log(f"guided send uncertain {job.message_id}; retained for parent")
+        return True
+    if sent is not None:
+        remote_id = track_sent_for_receipts(
+            sent,
+            job.recipient,
+            local_message_id=job.message_id,
+            flow=job.flow_kind,
+        )
+        remember_sent(
+            job.audio_path, job.recipient, entry_id=sent_entry_id(job), flow=job.flow_kind
+        )
+        outbox_store.complete(job)
+        send_success_notices.put(time.monotonic())
+        log_event(
+            "sent",
+            flow=job.flow_kind,
+            message_id=job.message_id,
+            target=job.recipient,
+            dur=job.duration,
+            remote_id=remote_id,
+        )
+        log(f"SENT guided {job.message_id}")
+        return True
+    outbox_store.set_state(job, "pending")
+    log_event(
+        "outbox_retry",
+        message_id=job.message_id,
+        flow=job.flow_kind,
+        target=job.recipient,
+    )
+    log(f"guided send retry {job.message_id}")
+    return False
+
+
+def sender_loop():
+    failures = 0
+    while True:
+        guided = outbox_store.jobs()
+        if guided:
+            if send_guided_job(guided[0]):
+                failures = 0
+                continue
+            failures += 1
+            time.sleep(min(60, 5 * failures))
+            continue
+        legacy = legacy_outbox_files()
+        if legacy:
+            if send_legacy_outbox_file(legacy[0]):
+                failures = 0
+                continue
+            failures += 1
+            if failures == SEND_FAIL_BEEP_AT:
+                log_event("send_failed", flow="legacy", reason="send")
+                if not _recording and not _guided_active:
+                    beep("fail")
+            time.sleep(min(60, 5 * failures))
+            continue
+        failures = 0
+        time.sleep(0.5)
+
+
+_led_last = 0.0
+
+
+def refresh_led(force=False, settings=None):
+    global _led_last
+    now = time.monotonic()
+    if not force and now - _led_last < LED_REFRESH_S:
+        return
+    _led_last = now
+    settings = settings or caregiver_settings()
+    lamp_enabled = settings["arrival_signal"] in {"ring_and_lamp", "lamp_only"}
+    (led.on if queued() and lamp_enabled and not quiet_hours(settings) else led.off)()
+
+
+def ring_windows():
+    windows, elapsed = [], 0.0
+    for is_note, duration in RING_PHRASE:
+        if is_note:
+            windows.append((elapsed, elapsed + min(0.8, duration / 2)))
+        elapsed += duration
+    return windows
+
+
+RING_WINS = ring_windows()
+def ring_lamp_on(elapsed, windows):
+    """Flash on each note when the tune's rhythm is known, else blink steadily."""
+    if windows is None:
+        return (elapsed % 0.9) < 0.45
+    return any(start <= elapsed < end for start, end in windows)
+
+
+_known = None
+_seen_ever = set()
+_ring_last = 0.0
+
+
+def mark_queue_known():
+    """Suppress a delayed ring for arrivals that queued during a child session."""
+    global _known
+    snapshot = set(queued())
+    _known = snapshot
+    _seen_ever.update(snapshot)
+
+
+def maybe_ring():
+    global _known, _ring_last
+    now = time.monotonic()
+    if now - _ring_last < LED_REFRESH_S:
+        return
+    _ring_last = now
+    snapshot = set(queued())
+    if _known is None:
+        _known = snapshot
+        _seen_ever.update(snapshot)
+        return
+    fresh = (snapshot - _known) - _seen_ever
+    _known = snapshot
+    _seen_ever.update(snapshot)
+    settings = caregiver_settings()
+    if fresh and not quiet_hours(settings) and settings["arrival_signal"] != "silent":
+        ring_alert(settings=settings, ringtone=arrival_ringtone(max(fresh)))
+
+
+def arrival_ringtone(name):
+    """Return (path, lamp_windows) for the contact who sent a queued message.
+
+    Ringing is only a cue, so any doubt about the sender rings the box-wide
+    ringtone instead (None); it never affects routing.
+    """
+    meta = queue_metadata(Path(QUEUE_DIR) / name) or {}
+    chat = meta.get("chat")
+    if not isinstance(chat, str):
+        return None
+    try:
+        if ContactStore(CONTACTS_FILE).contact(chat) is None:
+            return None
+        path, windows = contact_ringtones.contact_ringtone(chat)
+    except (ContactError, OSError, ValueError) as exc:
+        log(f"contact ringtone unavailable: {type(exc).__name__}")
+        return None
+    return os.fspath(path), windows
+
+
+def prepare_contact_ringtones():
+    """Generate missing chimes in the background so first arrivals ring at once."""
+
+    def run():
+        try:
+            jids = ContactStore(CONTACTS_FILE).allowed_jids()
+        except (ContactError, OSError):
+            return
+        for jid in jids:
+            try:
+                contact_ringtones.contact_ringtone(jid)
+            except (OSError, ValueError) as exc:
+                log(f"contact ringtone generation failed: {type(exc).__name__}")
+
+    threading.Thread(target=run, name="contact-ringtones", daemon=True).start()
+
+
+def maybe_manual_ring():
+    if not os.path.exists(RING_REQUEST_FILE):
+        return
+    # Keep the marker in place so a crash cannot lose the request and repeated
+    # dashboard taps stay idempotent until playback finishes.
+    if not ring_alert(source="dashboard"):
+        return
+    try:
+        os.remove(RING_REQUEST_FILE)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log(f"manual ring request error: {exc}")
+
+
+def ring_alert(source="new_message", settings=None, ringtone=None):
+    settings = settings or caregiver_settings()
+    if ringtone is None:
+        windows = RING_WINS if settings.get("ringtone_id") == "ding_dong" else None
+        ringtone = (os.fspath(ringtone_path(settings)), windows)
+    path, windows = ringtone
+    manual = source == "dashboard"
+    signal = "ring_and_lamp" if manual else settings["arrival_signal"]
+    play_ring = signal in {"ring_and_lamp", "ring_only"}
+    flash_lamp = signal in {"ring_and_lamp", "lamp_only"}
+    if play_ring and not os.path.exists(path):
+        log(f"ring skipped ({source}): ringtone unavailable")
+        return False
+    log(f"ringing: {source}")
+    log_event("ring", source=source)
+    process = subprocess.Popen(["aplay", "-q", "-D", SPK_DEV, path]) if play_ring else None
+    started = time.monotonic()
+    try:
+        while (process is not None and process.poll() is None) or (
+            process is None and time.monotonic() - started < 9
+        ):
+            elapsed = time.monotonic() - started
+            (led.on if flash_lamp and ring_lamp_on(elapsed, windows) else led.off)()
+            if button.is_pressed:
+                if process is not None:
+                    process.terminate()
+                log("ring cut by press")
+                break
+            time.sleep(0.02)
+    finally:
+        if process is not None and process.poll() is None:
+            process.wait()
+        refresh_led(force=True)
+    return process is None or process.returncode == 0
+
+
+def load_event_metadata(fname):
+    """Compatibility for WAVs queued before durable sidecars were deployed."""
+    try:
+        match = None
+        with open(EVENTS_FILE, encoding="utf-8") as handle:
+            for line in handle:
+                event = json.loads(line)
+                if event.get("type") == "received" and event.get("file") == fname:
+                    match = {
+                        "chat": event.get("chat"),
+                        "msgid": event.get("msgid"),
+                        "sender_jid": event.get("sender_jid"),
+                    }
+        return match
+    except (FileNotFoundError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def queue_metadata(wav_path):
+    meta_path = str(wav_path) + ".json"
+    try:
+        with open(meta_path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError):
+        return load_event_metadata(os.path.basename(wav_path))
+
+
+def recover_inflight():
+    for _filename in recover_inflight_files(QUEUE_DIR):
+        log_event("guided_inbound_recovered")
+
+
+def claim_oldest():
+    names = queued()
+    if not names:
+        return None
+    source = Path(QUEUE_DIR) / names[0]
+    metadata = queue_metadata(source)
+    claimed = claim_inbox_file(QUEUE_DIR, source.name)
+    return {"path": claimed, "meta": metadata}
+
+
+def finish_claim(claim):
+    archive_played_file(
+        QUEUE_DIR,
+        claim["path"],
+        metadata=claim.get("meta"),
+        played_at=claim.get("played_at"),
+    )
+
+
+def release_claim(claim):
+    release_inbox_file(QUEUE_DIR, claim["path"])
+
+
+def _background(name, action, *args, **kwargs):
+    """Run a best-effort Signal side effect without delaying audio or the button."""
+
+    def run():
+        try:
+            action(*args, **kwargs)
+        except SignalError as exc:
+            log(f"{name} failed: {exc.reason}")
+        except Exception as exc:
+            log(f"{name} error: {type(exc).__name__}")
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+
+
+def react_played(meta):
+    if not meta or not meta.get("msgid") or not meta.get("chat") or not meta.get("sender_jid"):
+        return
+    try:
+        target_timestamp = int(meta["msgid"])
+    except (TypeError, ValueError):
+        return
+    _background(
+        "react",
+        signal_backend.send_reaction,
+        meta["chat"],
+        meta["sender_jid"],
+        target_timestamp,
+        "🎧",
+    )
+
+
+def wait_for_stable_open():
+    since = None
+    while True:
+        time.sleep(0.05)
+        if not _guided_active:
+            refresh_led()
+        if not button.is_pressed:
+            since = since or time.monotonic()
+            if time.monotonic() - since >= SETTLE_OPEN_S:
+                return
+        else:
+            since = None
+
+
+def wait_for_confirmed_press(timeout=None):
+    deadline = None if timeout is None else time.monotonic() + timeout
+    closed_since = None
+    while deadline is None or time.monotonic() < deadline:
+        now = time.monotonic()
+        if button.is_pressed:
+            closed_since = closed_since or now
+            if now - closed_since >= CONFIRM_PRESS_S:
+                return True
+        else:
+            closed_since = None
+        time.sleep(POLL_S)
+    return False
+
+
+def play_audio_ordinary(path):
+    """Play all audio and discard every press made during it."""
+    subprocess.run(
+        ["aplay", "-q", "-D", SPK_DEV, str(path)],
+        check=True,
+        timeout=600,
+    )
+    discard_held_playback_press(lambda: button.is_pressed, wait_for_stable_open)
+
+
+def play_pending_listened(limit=4):
+    """Play durable acknowledgements while the button service owns audio."""
+    played = 0
+    for _ in range(max(0, limit)):
+        notice = receipt_store.claim_next()
+        if notice is None:
+            break
+        clip = notice.clip or LISTENED_FALLBACK_WAV
+        if not os.path.isabs(clip) or not os.path.exists(clip):
+            receipt_store.release(notice)
+            announcement_gate.blocked()
+            log_event(
+                "listen_announcement_blocked",
+                listener=notice.listener_name,
+                reason="missing_clip",
+            )
+            log(f"listen announcement blocked: missing {clip}")
+            break
+        try:
+            play_audio_ordinary(clip)
+            receipt_store.complete(notice)
+            played += 1
+            log_event("listen_announced", listener=notice.listener_name)
+            log(f"announced listened receipt: {notice.listener_name}")
+        except Exception as exc:
+            receipt_store.release(notice)
+            announcement_gate.blocked()
+            log_event(
+                "listen_announcement_blocked",
+                listener=notice.listener_name,
+                reason=type(exc).__name__,
+            )
+            log(f"listen announcement error: {exc}")
+            break
+    return played
+
+
+def play_send_success_cue():
+    """Keep one audio owner, but yield to a new press without consuming it."""
+    process = subprocess.Popen(["aplay", "-q", "-D", SPK_DEV, SEND_SUCCESS_WAV])
+    deadline = time.monotonic() + 5
+    try:
+        while (code := process.poll()) is None:
+            if button.is_pressed:
+                return
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired("aplay", 5)
+            time.sleep(POLL_S)
+        if code:
+            raise subprocess.CalledProcessError(code, "aplay")
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=0.2)
+
+
+def maybe_play_send_success():
+    """The main audio owner plays accepted-send cues only while idle."""
+    if _recording or _guided_active or button.is_pressed:
+        return False
+    try:
+        accepted_at = send_success_notices.get_nowait()
+    except queue.Empty:
+        return False
+    # A Blast accepts one send per recipient; one cue covers them all.
+    while True:
+        try:
+            accepted_at = send_success_notices.get_nowait()
+        except queue.Empty:
+            break
+    # A late cue could be mistaken for confirmation of a newer recording.
+    if time.monotonic() - accepted_at > 30:
+        return False
+    try:
+        play_send_success_cue()
+    except (OSError, subprocess.SubprocessError):
+        # Audio failure must never turn an accepted message into a retry.
+        log_event("send_cue_unavailable")
+        return False
+    return True
+
+
+def maybe_play_pending_listened():
+    """Announce new played receipts promptly whenever the speaker is idle."""
+    busy = _recording or _guided_active or button.is_pressed
+    if not announcement_gate.ready(busy=busy):
+        return 0
+    if receipt_store.pending_count() == 0:
+        return 0
+    announcement_gate.succeeded()
+    return play_pending_listened()
+
+
+def wait_for_approval(timeout, session_id=None):
+    if not wait_for_confirmed_press(timeout):
+        return False
+    acknowledge_guided_press("approve", session_id)
+    wait_for_stable_open()
+    return True
+
+
+def play_audio_for_approval(path, session_id=None, *, action="approve_warning"):
+    """Consume only a fresh deliberate press in review or deletion warning."""
+    discard_held_playback_press(lambda: button.is_pressed, wait_for_stable_open)
+    process = subprocess.Popen(["aplay", "-q", "-D", SPK_DEV, str(path)])
+    approved = False
+    try:
+        closed_since = None
+        while process.poll() is None:
+            now = time.monotonic()
+            if button.is_pressed:
+                closed_since = closed_since or now
+                if now - closed_since >= CONFIRM_PRESS_S:
+                    approved = True
+                    process.terminate()
+                    break
+            else:
+                closed_since = None
+            time.sleep(POLL_S)
+    finally:
+        if process.poll() is None:
+            process.wait()
+    if approved:
+        acknowledge_guided_press(action, session_id)
+    wait_for_stable_open()
+    return approved
+
+
+def play_warning_for_approval(path, session_id=None):
+    return play_audio_for_approval(path, session_id)
+
+
+def presence(kind, recipient):
+    if recipient == BLAST_JID:
+        return
+    # Signal has no "recording audio" indicator; typing is the closest signal.
+    _background("presence", signal_backend.send_typing, recipient, stop=kind != "recording")
+
+
+def cleanup_temp_recordings():
+    os.makedirs(TEMP_DIR, exist_ok=True)
+    for path in Path(TEMP_DIR).iterdir():
+        if path.is_file() and path.suffix in {".raw", ".wav", ".ogg", ".m4a", ".part"}:
+            path.unlink()
+
+
+def capture_guided_recording(recipient, session_id=None, max_seconds=60):
+    global _recording
+    _recording = True
+    led.on()
+    capture_id = uuid.uuid4().hex
+    raw_path = Path(TEMP_DIR) / f"{capture_id}.raw"
+    wav_path = Path(TEMP_DIR) / f"{capture_id}.wav"
+    vad = EnergyVAD(silence_seconds=GUIDED_SILENCE_SECONDS)
+    process = subprocess.Popen(
+        [
+            "arecord",
+            "-q",
+            "-D",
+            MIC_DEV,
+            "-t",
+            "raw",
+            "-f",
+            "S16_LE",
+            "-r",
+            "16000",
+            "-c",
+            "1",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    started = time.monotonic()
+    vad.start(started)
+    presence("recording", recipient)
+    presence_last = started
+    closed_since = None
+    stopped_by_press = False
+    try:
+        with open(raw_path, "wb") as raw:
+            while True:
+                now = time.monotonic()
+                readable, _, _ = select.select([process.stdout], [], [], 0.02)
+                if readable:
+                    chunk = os.read(process.stdout.fileno(), 4096)
+                    if chunk:
+                        raw.write(chunk)
+                        vad.feed(chunk, now=now)
+                if button.is_pressed:
+                    closed_since = closed_since or now
+                    if now - closed_since >= CONFIRM_PRESS_S:
+                        stopped_by_press = True
+                        break
+                else:
+                    closed_since = None
+                if vad.silence_expired(now):
+                    break
+                if now - started >= max_seconds:
+                    break
+                if now - presence_last >= 8:
+                    presence("recording", recipient)
+                    presence_last = now
+                if process.poll() is not None:
+                    raise RuntimeError("arecord exited unexpectedly")
+            process.send_signal(signal.SIGINT)
+            try:
+                remainder, _ = process.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                remainder, _ = process.communicate(timeout=3)
+            if remainder:
+                raw.write(remainder)
+                vad.feed(remainder, now=time.monotonic())
+            raw.flush()
+            os.fsync(raw.fileno())
+    except Exception:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=3)
+        for path in (raw_path, wav_path):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+    finally:
+        presence("paused", recipient)
+        led.off()
+        _recording = False
+        if stopped_by_press:
+            acknowledge_guided_press("stop_recording", session_id)
+            wait_for_stable_open()
+
+    bounds = vad.trim_bounds()
+    if bounds is None:
+        raw_path.unlink(missing_ok=True)
+        return RecordingResult(None, time.monotonic() - started, False)
+    duration = raw_pcm_to_trimmed_wav(str(raw_path), str(wav_path), bounds)
+    raw_path.unlink(missing_ok=True)
+    return RecordingResult(str(wav_path), duration, True)
+
+
+class PiGuidedIO:
+    def __init__(self, recipient, session_id, max_seconds):
+        self.recipient = recipient
+        self.session_id = session_id
+        self.max_seconds = max_seconds
+
+    def play_ordinary(self, path):
+        play_audio_ordinary(path)
+
+    def play_review_for_approval(self, path):
+        return play_audio_for_approval(path, self.session_id, action="approve_review")
+
+    def record(self):
+        return capture_guided_recording(
+            self.recipient, self.session_id, self.max_seconds
+        )
+
+    def wait_for_approval(self, timeout):
+        return wait_for_approval(timeout, self.session_id)
+
+    def play_warning_for_approval(self, path):
+        return play_warning_for_approval(path, self.session_id)
+
+    def delete(self, path):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+def play_next_legacy():
+    play_pending_listened()
+    names = queued()
+    if not names:
+        return
+    path = Path(QUEUE_DIR) / names[0]
+    meta = queue_metadata(path)
+    log(f"playing {names[0]} ({len(names)} waiting)")
+    try:
+        subprocess.run(["aplay", "-q", "-D", SPK_DEV, str(path)], check=True, timeout=600)
+        played_at = time.time()
+        archive_played_file(
+            QUEUE_DIR, path, metadata=meta, played_at=played_at
+        )
+        react_played(meta)
+        try:
+            wait_s = time.time() - int(names[0].split("-", 1)[0]) / 1000
+        except ValueError:
+            wait_s = None
+        log_event("played", wait_s=wait_s)
+    except Exception as exc:
+        log(f"play error: {exc}")
+        beep("fail")
+    wait_for_stable_open()
+    refresh_led(force=True)
+
+
+def trim_recording_end(source, target, keep_s):
+    """Write the first ``keep_s`` seconds of ``source`` to ``target``.
+
+    Returns the new duration, or None when nothing should change; the caller
+    then sends the untrimmed recording rather than losing the message.
+    """
+    if keep_s <= 0:
+        return None
+    try:
+        with wave.open(source, "rb") as src:
+            params = src.getparams()
+            frames = src.readframes(min(src.getnframes(), int(keep_s * src.getframerate())))
+        with wave.open(target, "wb") as out:
+            out.setparams(params)
+            out.writeframes(frames)
+    except (OSError, EOFError, wave.Error) as exc:
+        log(f"release trim skipped: {type(exc).__name__}")
+        try:
+            os.remove(target)
+        except OSError:
+            pass
+        return None
+    return len(frames) / params.sampwidth / params.nchannels / params.framerate
+
+
+def record_and_send_legacy(settings=None, pressed_at=None):
+    global _recording
+    settings = settings or caregiver_settings()
+    max_seconds = settings["max_recording_seconds"]
+    card_state, context = claim_fresh_card_intent()
+    intent = acknowledge_and_classify_legacy_press(pressed_at)
+    if intent == "play":
+        wait_for_stable_open()
+        if card_state in {"claimed", "expired"}:
+            # Hold-to-record still needs a hold. A quick release consumes the
+            # one-shot choice without playing an unrelated queued message or
+            # creating a near-silent recording.
+            log_event("nfc_recording_cancelled", reason="short_press")
+            return
+        play_next_legacy()
+        return
+    if card_state in {"stale", "expired"}:
+        block_unavailable_recipient()
+        return
+    if card_state == "none":
+        context = recording_recipient_context()
+    if context is None:
+        block_unavailable_recipient()
+        return
+    recipient = context["contact"]["jid"]
+    if recipient == BLAST_JID and not blast_recipients():
+        block_unavailable_recipient()
+        return
+    if context["via_card"] and not ensure_nfc_confirmation(context):
+        log_event("nfc_confirmation_failed")
+        return
+    if context["via_card"] and not button.is_pressed:
+        return
+    _recording = True
+    led.on()
+    part = os.path.join(OUTBOX_DIR, f"{int(time.time() * 1000)}.part")
+    recorder = subprocess.Popen(
+        [
+            "arecord",
+            "-q",
+            "-D",
+            MIC_DEV,
+            "-t",
+            "wav",
+            "-f",
+            "S16_LE",
+            "-r",
+            "48000",
+            "-c",
+            "1",
+            "-d",
+            str(max_seconds + 2),
+            part,
+        ]
+    )
+    started = time.monotonic()
+    open_since = None
+    presence_last = None
+    try:
+        while True:
+            time.sleep(POLL_S)
+            now = time.monotonic()
+            if now - started >= MIN_HOLD_S and (
+                presence_last is None or now - presence_last >= 8
+            ):
+                presence("recording", recipient)
+                presence_last = now
+            if not button.is_pressed:
+                open_since = open_since or now
+                if now - open_since >= CONFIRM_RELEASE_S:
+                    break
+            else:
+                open_since = None
+            if now - started >= max_seconds:
+                break
+        held = min(time.monotonic() - started, max_seconds)
+        led.off()
+        recorder.send_signal(signal.SIGINT)
+        recorder.wait()
+        if presence_last:
+            presence("paused", recipient)
+        source = part
+        if open_since is not None:
+            trimmed = part[:-5] + ".trim.part"
+            duration = trim_recording_end(
+                part, trimmed, open_since - started - RELEASE_TRIM_S
+            )
+            if duration is not None:
+                source, held = trimmed, duration
+        if recipient == BLAST_JID:
+            # The guided outbox splits a Blast into one job per recipient.
+            outbox_store.approve(source, BLAST_JID, "blast", held)
+            log_event("blast_recorded", dur=held)
+            for path in {source, part}:
+                os.remove(path)
+            return
+        final_path = part[:-5] + f"-{held:.1f}.wav"
+        bind_legacy_job_recipient(final_path, recipient)
+        os.replace(source, final_path)
+        if source != part:
+            os.remove(part)
+    finally:
+        _recording = False
+
+
+def run_guided_once(settings=None):
+    global _guided_active
+    settings = settings or caregiver_settings()
+    session_id = uuid.uuid4().hex
+    card_state, context = claim_fresh_card_intent()
+    if card_state == "expired":
+        block_unavailable_recipient()
+        return
+    claim = None if card_state == "claimed" else claim_oldest()
+    if card_state == "stale" and not claim:
+        block_unavailable_recipient()
+        return
+    flow_kind = "reply" if claim else "standalone"
+    metadata = claim["meta"] if claim else None
+    if not claim and card_state == "none":
+        context = recording_recipient_context()
+    recipient = metadata.get("chat") if metadata else (
+        context["contact"]["jid"] if context else None
+    )
+    if not claim:
+        if context is None or (recipient == BLAST_JID and not blast_recipients()):
+            block_unavailable_recipient()
+            return
+        if context["via_card"] and not ensure_nfc_confirmation(context):
+            log_event("nfc_confirmation_failed")
+            return
+    claim_recipient_allowed = False
+    if claim and recipient:
+        try:
+            claim_recipient_allowed = recipient in ContactStore(CONTACTS_FILE).allowed_jids()
+        except (ContactError, OSError):
+            claim_recipient_allowed = False
+    if claim and (not recipient or not claim_recipient_allowed):
+        # The message may be heard, but a reply is never guessed or rerouted.
+        try:
+            play_audio_ordinary(claim["path"])
+            claim["played_at"] = time.time()
+            finish_claim(claim)
+            log_event("guided_unroutable_inbound")
+        except Exception:
+            release_claim(claim)
+            raise
+        return
+
+    led.off()
+    io = PiGuidedIO(recipient, session_id, settings["max_recording_seconds"])
+
+    def session_event(kind, **data):
+        if kind == "guided_session_started" and claim:
+            data["source_file"] = claim["path"].name
+        log_event(kind, **data)
+        if kind == "guided_inbound_played":
+            claim["played_at"] = time.time()
+            react_played(metadata)
+
+    session = GuidedSession(io, outbox_store, session_event)
+    _guided_active = True
+    outcome = None
+    try:
+        # Catch a receipt that arrived after the idle loop saw this press. The
+        # announcement finishes before the requested child interaction begins.
+        play_pending_listened()
+        outcome = session.run(
+            recipient=recipient,
+            flow_kind=flow_kind,
+            countdown_path=str(PROMPTS["reply" if claim else "standalone"]),
+            send_prompt_path=str(PROMPTS["send"]),
+            delete_warning_path=str(PROMPTS["delete_warning"]),
+            not_sent_path=str(PROMPTS["not_sent"]),
+            incoming_path=str(claim["path"]) if claim else None,
+            session_id=session_id,
+            auto_record_after_incoming=settings["after_listening"] == "invite_reply",
+        )
+        if claim:
+            finish_claim(claim)
+    except Exception:
+        cleanup_temp_recordings()
+        if claim:
+            release_claim(claim)
+        log_event(
+            "guided_session_interrupted", flow=flow_kind, session_id=session_id
+        )
+        raise
+    finally:
+        _guided_active = False
+        ring_waiting = should_ring_after_unsent_session(
+            outcome, bool(queued()), quiet_hours(settings)
+        )
+        mark_queue_known()
+        refresh_led(force=True)
+        if ring_waiting:
+            waiting = queued()
+            ring_alert(
+                source="queued_after_unsent",
+                ringtone=arrival_ringtone(waiting[-1]) if waiting else None,
+            )
+
+
+def validate_prompts():
+    invalid = invalid_prompt_files(PROMPTS.values())
+    if invalid:
+        raise RuntimeError(
+            "guided reply prompt assets missing/invalid: " + ", ".join(invalid)
+        )
+
+
+def make_button():
+    if BUTTON_INPUT:
+        log(f"button input: keyboard key {BUTTON_KEY}")
+        return KeyboardButton(BUTTON_INPUT, BUTTON_KEY)
+    return Button(BUTTON_PIN)
+
+
+def main():
+    global button, led, outbox_store, receipt_store
+    make_beeps()
+    os.makedirs(QUEUE_DIR, exist_ok=True)
+    os.makedirs(OUTBOX_DIR, exist_ok=True)
+    os.makedirs(TEMP_DIR, exist_ok=True)
+    outbox_store = OutboxStore(OUTBOX_DIR)
+    receipt_store = ReceiptStore(LISTENED_DIR)
+    recover_inflight()
+    for _ in range(receipt_store.recover_inflight()):
+        log_event("listen_announcement_recovered")
+    cleanup_temp_recordings()
+    for partial in Path(OUTBOX_DIR).glob("*.part"):
+        partial.unlink()
+    for message_id in outbox_store.recover_startup():
+        log_event("outbox_uncertain", message_id=message_id)
+
+    if "--drain" in sys.argv:
+        ok = True
+        for job in outbox_store.jobs():
+            ok = send_guided_job(job) and ok
+        for filename in legacy_outbox_files():
+            ok = send_legacy_outbox_file(filename) and ok
+        return 0 if ok else 1
+
+    try:
+        validate_prompts()
+    except RuntimeError as exc:
+        log(str(exc))
+        return 2
+
+    threading.Thread(target=sender_loop, daemon=True).start()
+    button = make_button()
+    led = LED(LED_PIN)
+    apply_master_volume()
+    if button.is_pressed:
+        log("switch CLOSED at startup - waiting for it to open")
+    wait_for_stable_open()
+    refresh_led(force=True)
+    startup_settings = caregiver_settings()
+    log(
+        f'armed: recording_mode={startup_settings["recording_mode"]} '
+        f'after_listening={startup_settings["after_listening"]} '
+        f"routing_mode={routing_mode()} "
+        f"({len(queued())} queued, "
+        f"{len(outbox_store.jobs()) + len(legacy_outbox_files())} unsent)"
+    )
+    announce_runtime_ready()
+    prepare_contact_ringtones()
+
+    while True:
+        wait_for_stable_open()
+        while not button.is_pressed:
+            time.sleep(POLL_S)
+            apply_master_volume()
+            maybe_play_send_success()
+            if button.is_pressed:
+                break
+            play_pending_nfc_announcement()
+            maybe_play_pending_listened()
+            refresh_led()
+            maybe_manual_ring()
+            maybe_ring()
+        closed_at = time.monotonic()
+        solid = True
+        while time.monotonic() - closed_at < CONFIRM_PRESS_S:
+            time.sleep(POLL_S)
+            if not button.is_pressed:
+                solid = False
+                break
+        if not solid:
+            continue
+        interaction_settings = caregiver_settings()
+        try:
+            if interaction_settings["recording_mode"] == "tap_review":
+                # The session starts from this press only after its release; it can
+                # never be carried into incoming audio, countdown, or recording.
+                acknowledge_guided_press("start_session")
+                wait_for_stable_open()
+                run_guided_once(interaction_settings)
+            else:
+                record_and_send_legacy(interaction_settings, pressed_at=closed_at)
+        except Exception as exc:
+            log(f"button flow error: {exc}")
+            log_event(
+                "button_flow_error",
+                recording_mode=interaction_settings["recording_mode"],
+                error=type(exc).__name__,
+            )
+            if not _guided_active:
+                beep("fail")
+        finally:
+            refresh_led(force=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
