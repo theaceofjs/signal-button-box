@@ -31,19 +31,22 @@ adapted to Signal.
 Button Box does not register its own Signal account. It **links to an existing
 account as a secondary device**, the same way Signal Desktop does.
 
-1. **Use a dedicated number OR use 'Signal Login' (experimental Android registration without a phone number).** Get a separate number (a cheap prepaid SIM or a
-   VoIP number that can receive an SMS or call) and register it in the Signal
-   app on a spare phone. Alternatively, you can try Signal Login, but note it costs $2.99 and it's a new Signal feature in testing. Once registered, the phone stays the primary Signal device; the box is a
+1. **Use a dedicated number OR use 'Signal Login' (experimental Android
+   registration without a phone number).** Get a separate number (a cheap
+   prepaid SIM or a VoIP number that can receive an SMS or call) and register
+   it in the Signal app on a spare phone. Alternatively, you can try Signal
+   Login, but note it costs $2.99 and it's a new Signal feature in testing.
+   Once registered, the phone stays the primary Signal device; the box is a
    linked device. A linked device receives *everything* the account receives,
    so don't link the box to your personal account.
-3. **Set a profile name** on that phone (for example "Kids' Button Box"). This
+2. **Set a profile name** on that phone (for example "Kids' Button Box"). This
    is what family members see.
-4. **Add family** as contacts on that phone, and have them message the box's
+3. **Add family** as contacts on that phone, and have them message the box's
    number once so Signal knows both sides.
-5. **Link the box** during onboarding (Step 7): the setup page or terminal shows
+4. **Link the box** during onboarding (Step 7): the setup page or terminal shows
    a QR code. On the primary phone open *Settings → Linked devices → Link new
    device* and scan it. The code works once and expires after a few minutes.
-6. **Approve recipients** in setup or the dashboard. The box only sends to,
+5. **Approve recipients** in setup or the dashboard. The box only sends to,
    and only plays messages from, people and groups you approve. Attachments
    from anyone else are deleted.
 
