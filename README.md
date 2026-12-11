@@ -31,18 +31,23 @@ adapted to Signal.
 Button Box does not register its own Signal account. It **links to an existing
 account as a secondary device**, the same way Signal Desktop does.
 
-1. **Use a dedicated number OR use 'Signal Login' (experimental Android
-   registration without a phone number).** Get a separate number (a cheap
-   prepaid SIM or a VoIP number that can receive an SMS or call) and register
-   it in the Signal app on a spare phone. Alternatively, you can try Signal
-   Login, but note it costs $2.99 and it's a new Signal feature in testing.
+1. **Create a separate Signal account for the box.** Two ways:
+   - **Phone number (recommended):** get a separate number (a cheap prepaid
+     SIM or a VoIP number that can receive an SMS or call) and register it in
+     the Signal app on a spare phone.
+   - **Signal Login (experimental):** register without a phone number. It is a
+     new Signal feature in testing: Android beta only, needs Google Play, costs
+     a one-time $2.99, and you must save the Account ID and Recovery Key it
+     gives you. It has worked on one box so far.
+
    Once registered, the phone stays the primary Signal device; the box is a
    linked device. A linked device receives *everything* the account receives,
    so don't link the box to your personal account.
 2. **Set a profile name** on that phone (for example "Kids' Button Box"). This
    is what family members see.
 3. **Add family** as contacts on that phone, and have them message the box's
-   number once so Signal knows both sides.
+   account once so Signal knows both sides. With Signal Login there is no
+   number, so they find the box by its Signal username.
 4. **Link the box** during onboarding (Step 7): the setup page or terminal shows
    a QR code. On the primary phone open *Settings → Linked devices → Link new
    device* and scan it. The code works once and expires after a few minutes.
@@ -80,6 +85,8 @@ never part of this repository.
 - **Linked-device caveats.** The box gets everything the linked account gets,
   depends on the primary phone staying registered, and can be unlinked by
   Signal after long inactivity.
+- **Signal Login accounts are lightly tested.** One box runs on a Signal Login
+  (no phone number) account without problems; it has not been tried elsewhere.
 - **signal-cli tracks Signal's servers.** An old signal-cli can stop working
   after a Signal protocol change; update it with `scripts/install/signal-cli.sh`.
 - **No login on the dashboard.** Anyone on the home network can use it. Keep it
