@@ -316,13 +316,13 @@ class DashboardQueueHoldTests(unittest.TestCase):
             audio.setframerate(8000)
             audio.writeframes(b"\0\0" * 8000)
         kept = sent_history.record_sent(
-            dashboard.OUTBOX_DIR, source, self.family, entry_id="m1", flow="reply"
+            dashboard.OUTBOX_DIR, source, self.family, entry_id="private-sent-entry", flow="reply"
         )
         [item] = dashboard.build_data()["recently_sent"]
         self.assertEqual(item["chat"], "Family")
         self.assertFalse(item["blast"])
         self.assertTrue(item["available"])
-        self.assertNotIn("m1", json.dumps(item))
+        self.assertNotIn("private-sent-entry", json.dumps(item))
         handler = dashboard.Handler.__new__(dashboard.Handler)
         handler.headers = {"Host": "button-box.local"}
         handler.client_address = ("192.168.1.20", 12345)
@@ -335,7 +335,7 @@ class DashboardQueueHoldTests(unittest.TestCase):
         handler.do_GET()
         self.assertEqual((response["code"], response["ctype"]), (200, "audio/wav"))
         self.assertEqual(response["body"], kept.read_bytes())
-        played_token = dashboard.public_message_token("played", "m1.wav")
+        played_token = dashboard.public_message_token("played", "private-sent-entry.wav")
         handler.path = f"/audio/{played_token}?sent=1"
         handler.do_GET()
         self.assertEqual(response["code"], 400)
