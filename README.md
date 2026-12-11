@@ -33,7 +33,7 @@ account as a secondary device**, the same way Signal Desktop does.
 
 1. **Use a dedicated number OR use 'Signal Login' (experimental Android registration without a phone number).** Get a separate number (a cheap prepaid SIM or a
    VoIP number that can receive an SMS or call) and register it in the Signal
-   app on a spare phone. Alternatively, you can try Signal Login, but note it's a new Signal feature in testing. That phone stays the primary device; the box is a
+   app on a spare phone. Alternatively, you can try Signal Login, but note it costs $2.99 and it's a new Signal feature in testing. Once registered, the phone stays the primary Signal device; the box is a
    linked device. A linked device receives *everything* the account receives,
    so don't link the box to your personal account.
 3. **Set a profile name** on that phone (for example "Kids' Button Box"). This
