@@ -1,11 +1,5 @@
 # Button Box for Signal
 
-![Illustrated Button Box with a glowing blue button and family portraits](assets/readme-hero.webp)
-
-**A screen-free box that lets kids send and receive Signal voice messages with
-family on their own.** Hold the big button to record, let go to send. When a
-reply arrives the box rings and lights up, and one press plays it.
-
 This is an independent fork of [Button Box](https://github.com/button-box/button-box)
 (MIT). Upstream talks to WhatsApp through `wacli`; this fork replaces that
 backend with [signal-cli](https://github.com/AsamK/signal-cli), linked to a
